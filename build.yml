@@ -1,0 +1,706 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tulis file proyek
+        run: |
+          cat > settings.gradle <<'AFEOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          AFEOF
+          cat > gradle.properties <<'AFEOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+          org.gradle.configuration-cache=false
+
+          minecraft_version=26.1.2
+          loader_version=0.19.3
+          fabric_api_version=0.155.2+26.1.2
+
+          mod_version=1.0.0
+          maven_group=com.autofishminigame
+          archives_base_name=autofish-minigame
+          AFEOF
+          cat > build.gradle <<'AFEOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version '1.16-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filteringCharset "UTF-8"
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 25
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+          AFEOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'AFEOF'
+          {
+            "schemaVersion": 1,
+            "id": "autofishminigame",
+            "version": "${version}",
+            "name": "Auto Fish Minigame",
+            "description": "Minigame memancing (jaga ikan di zona hijau) + mode mancing otomatis.",
+            "authors": ["You"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["com.autofishminigame.AutoFishMod"],
+              "client": ["com.autofishminigame.client.AutoFishClient"]
+            },
+            "mixins": ["autofishminigame.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.19.0",
+              "minecraft": "~26.1",
+              "java": ">=25",
+              "fabric-api": "*"
+            }
+          }
+          AFEOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/autofishminigame.mixins.json <<'AFEOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "com.autofishminigame.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "mixins": ["FishingHookMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          AFEOF
+          mkdir -p src/main/resources/assets/autofishminigame/lang
+          cat > src/main/resources/assets/autofishminigame/lang/en_us.json <<'AFEOF'
+          {
+            "key.category.autofishminigame.main": "Auto Fish Minigame",
+            "key.autofishminigame.toggle": "Toggle Auto Fishing"
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame
+          cat > src/main/java/com/autofishminigame/Payloads.java <<'AFEOF'
+          package com.autofishminigame;
+
+          import net.minecraft.network.RegistryFriendlyByteBuf;
+          import net.minecraft.network.codec.ByteBufCodecs;
+          import net.minecraft.network.codec.StreamCodec;
+          import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+
+          public final class Payloads {
+              private Payloads() {}
+
+              // ---- Server -> Client ----
+
+              /** Ikan menyambar. */
+              public record Bite() implements CustomPacketPayload {
+                  public static final Type<Bite> TYPE = new Type<>(AutoFishMod.id("bite"));
+                  public static final StreamCodec<RegistryFriendlyByteBuf, Bite> CODEC = StreamCodec.unit(new Bite());
+                  @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+              }
+
+              /** Mulai minigame. */
+              public record Start(float zoneWidth) implements CustomPacketPayload {
+                  public static final Type<Start> TYPE = new Type<>(AutoFishMod.id("start"));
+                  public static final StreamCodec<RegistryFriendlyByteBuf, Start> CODEC =
+                          StreamCodec.composite(ByteBufCodecs.FLOAT, Start::zoneWidth, Start::new);
+                  @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+              }
+
+              /** Kartu hasil tangkapan. */
+              public record Result(String name, String rarity, float weight, double price) implements CustomPacketPayload {
+                  public static final Type<Result> TYPE = new Type<>(AutoFishMod.id("result"));
+                  public static final StreamCodec<RegistryFriendlyByteBuf, Result> CODEC = StreamCodec.composite(
+                          ByteBufCodecs.STRING_UTF8, Result::name,
+                          ByteBufCodecs.STRING_UTF8, Result::rarity,
+                          ByteBufCodecs.FLOAT, Result::weight,
+                          ByteBufCodecs.DOUBLE, Result::price,
+                          Result::new);
+                  @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+              }
+
+              /** Ikan lolos. */
+              public record Lost() implements CustomPacketPayload {
+                  public static final Type<Lost> TYPE = new Type<>(AutoFishMod.id("lost"));
+                  public static final StreamCodec<RegistryFriendlyByteBuf, Lost> CODEC = StreamCodec.unit(new Lost());
+                  @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+              }
+
+              // ---- Client -> Server ----
+
+              /** Minigame selesai: menang atau kalah. */
+              public record Finish(boolean win) implements CustomPacketPayload {
+                  public static final Type<Finish> TYPE = new Type<>(AutoFishMod.id("finish"));
+                  public static final StreamCodec<RegistryFriendlyByteBuf, Finish> CODEC =
+                          StreamCodec.composite(ByteBufCodecs.BOOL, Finish::win, Finish::new);
+                  @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+              }
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame
+          cat > src/main/java/com/autofishminigame/AutoFishMod.java <<'AFEOF'
+          package com.autofishminigame;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.EquipmentSlot;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.entity.projectile.FishingHook;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.phys.AABB;
+
+          import java.util.Map;
+          import java.util.Random;
+          import java.util.Set;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.stream.Collectors;
+
+          public class AutoFishMod implements ModInitializer {
+              public static final String MOD_ID = "autofishminigame";
+
+              /** Lebar zona hijau (0..1). Makin kecil makin susah. */
+              public static final float ZONE_WIDTH = 0.30f;
+              /** Batas waktu minigame (tick). 20 tick = 1 detik. */
+              public static final long TIMEOUT_TICKS = 20L * 45;
+
+              public static final Map<UUID, Session> SESSIONS = new ConcurrentHashMap<>();
+              private static final Random RNG = new Random();
+
+              public static Identifier id(String path) {
+                  return Identifier.fromNamespaceAndPath(MOD_ID, path);
+              }
+
+              public static class Session {
+                  public final long startTick;
+                  public boolean won;
+                  public Session(long startTick) { this.startTick = startTick; }
+              }
+
+              @Override
+              public void onInitialize() {
+                  PayloadTypeRegistry.clientboundPlay().register(Payloads.Bite.TYPE, Payloads.Bite.CODEC);
+                  PayloadTypeRegistry.clientboundPlay().register(Payloads.Start.TYPE, Payloads.Start.CODEC);
+                  PayloadTypeRegistry.clientboundPlay().register(Payloads.Result.TYPE, Payloads.Result.CODEC);
+                  PayloadTypeRegistry.clientboundPlay().register(Payloads.Lost.TYPE, Payloads.Lost.CODEC);
+                  PayloadTypeRegistry.serverboundPlay().register(Payloads.Finish.TYPE, Payloads.Finish.CODEC);
+
+                  ServerPlayNetworking.registerGlobalReceiver(Payloads.Finish.TYPE, (payload, context) ->
+                          finish(context.player(), payload.win()));
+
+                  ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+                          SESSIONS.remove(handler.getPlayer().getUUID()));
+              }
+
+              public static void sendBite(ServerPlayer player) {
+                  if (ServerPlayNetworking.canSend(player, Payloads.Bite.TYPE)) {
+                      ServerPlayNetworking.send(player, new Payloads.Bite());
+                  }
+              }
+
+              public static void sendStart(ServerPlayer player) {
+                  ServerPlayNetworking.send(player, new Payloads.Start(ZONE_WIDTH));
+              }
+
+              /** Dipanggil saat minigame selesai (menang/kalah) atau timeout. */
+              public static void finish(ServerPlayer player, boolean win) {
+                  Session s = SESSIONS.get(player.getUUID());
+                  if (s == null) return;
+
+                  FishingHook bobber = player.fishing;
+                  if (bobber == null || bobber.isRemoved()) {
+                      SESSIONS.remove(player.getUUID());
+                      return;
+                  }
+
+                  if (!win) {
+                      SESSIONS.remove(player.getUUID());
+                      bobber.discard();
+                      if (ServerPlayNetworking.canSend(player, Payloads.Lost.TYPE)) {
+                          ServerPlayNetworking.send(player, new Payloads.Lost());
+                      }
+                      return;
+                  }
+
+                  InteractionHand hand = player.getMainHandItem().is(Items.FISHING_ROD)
+                          ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
+                  ItemStack rod = player.getItemInHand(hand);
+                  ServerLevel level = (ServerLevel) player.level();
+                  AABB box = bobber.getBoundingBox().inflate(3.0);
+
+                  Set<UUID> before = level.getEntitiesOfClass(ItemEntity.class, box, e -> true)
+                          .stream().map(Entity::getUUID).collect(Collectors.toSet());
+
+                  s.won = true;                      // izinkan tangkapan vanilla lewat
+                  int dmg = bobber.retrieve(rod);    // tarik pancingan -> loot vanilla
+                  SESSIONS.remove(player.getUUID());
+                  rod.hurtAndBreak(dmg, player,
+                          hand == InteractionHand.MAIN_HAND ? EquipmentSlot.MAINHAND : EquipmentSlot.OFFHAND);
+
+                  ItemStack loot = ItemStack.EMPTY;
+                  for (ItemEntity e : level.getEntitiesOfClass(ItemEntity.class, box, x -> !before.contains(x.getUUID()))) {
+                      loot = e.getItem();
+                      break;
+                  }
+                  sendResult(player, loot);
+              }
+
+              private static void sendResult(ServerPlayer player, ItemStack loot) {
+                  if (!ServerPlayNetworking.canSend(player, Payloads.Result.TYPE)) return;
+
+                  String rarity = rarityOf(loot);
+                  double basePerKg = switch (rarity) {
+                      case "JUNK" -> 50;
+                      case "UNCOMMON" -> 1200;
+                      case "RARE" -> 5000;
+                      default -> 500;
+                  };
+                  double weight = Math.round((0.5 + RNG.nextDouble() * 7.5) * 100.0) / 100.0;
+                  double price = Math.round(weight * basePerKg * (0.8 + RNG.nextDouble() * 0.4) * 100.0) / 100.0;
+
+                  String name = loot.isEmpty() ? "???" : loot.getHoverName().getString();
+                  ServerPlayNetworking.send(player, new Payloads.Result(name, rarity, (float) weight, price));
+              }
+
+              private static String rarityOf(ItemStack s) {
+                  if (s.isEmpty()) return "COMMON";
+                  if (s.isEnchanted() || s.is(Items.SADDLE) || s.is(Items.NAME_TAG) || s.is(Items.NAUTILUS_SHELL)) return "RARE";
+                  if (s.is(Items.TROPICAL_FISH) || s.is(Items.PUFFERFISH)) return "UNCOMMON";
+                  if (s.is(Items.COD) || s.is(Items.SALMON)) return "COMMON";
+                  if (s.is(Items.LILY_PAD) || s.is(Items.BOWL) || s.is(Items.STICK) || s.is(Items.STRING)
+                          || s.is(Items.BONE) || s.is(Items.LEATHER) || s.is(Items.ROTTEN_FLESH)
+                          || s.is(Items.TRIPWIRE_HOOK) || s.is(Items.INK_SAC) || s.is(Items.POTION)
+                          || s.is(Items.LEATHER_BOOTS) || s.is(Items.FISHING_ROD)) return "JUNK";
+                  return "COMMON";
+              }
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame/mixin
+          cat > src/main/java/com/autofishminigame/mixin/FishingHookMixin.java <<'AFEOF'
+          package com.autofishminigame.mixin;
+
+          import com.autofishminigame.AutoFishMod;
+          import com.autofishminigame.Payloads;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.EntityType;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.entity.projectile.FishingHook;
+          import net.minecraft.world.entity.projectile.Projectile;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.level.Level;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(FishingHook.class)
+          public abstract class FishingHookMixin extends Projectile {
+              // "nibble" = hitungan mundur jendela gigitan (tick) setelah ikan menyambar
+              @Shadow private int nibble;
+              @Shadow private Entity hookedIn;
+              @Shadow public abstract Player getPlayerOwner();
+
+              @Unique private boolean afm$notified;
+
+              protected FishingHookMixin(EntityType<? extends Projectile> type, Level level) {
+                  super(type, level);
+              }
+
+              /** Deteksi gigitan + tahan jendela gigitan selama minigame berjalan. */
+              @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+              private void afm$tick(CallbackInfo ci) {
+                  if (this.level().isClientSide()) return;
+                  if (!(this.getPlayerOwner() instanceof ServerPlayer player)) return;
+
+                  AutoFishMod.Session s = AutoFishMod.SESSIONS.get(player.getUUID());
+                  if (s != null) {
+                      if (this.nibble < 10) this.nibble = 10; // ikan jangan kabur
+                      if (this.level().getGameTime() - s.startTick > AutoFishMod.TIMEOUT_TICKS) {
+                          AutoFishMod.finish(player, false);
+                          ci.cancel();
+                      }
+                      return;
+                  }
+
+                  if (this.nibble > 0) {
+                      if (!afm$notified) {
+                          afm$notified = true;
+                          AutoFishMod.sendBite(player);
+                      }
+                  } else {
+                      afm$notified = false;
+                  }
+              }
+
+              /** Klik kanan saat ikan menyambar -> mulai minigame, bukan langsung tangkap. */
+              @Inject(method = "retrieve", at = @At("HEAD"), cancellable = true)
+              private void afm$retrieve(ItemStack rod, CallbackInfoReturnable<Integer> cir) {
+                  if (this.level().isClientSide()) return;
+                  if (!(this.getPlayerOwner() instanceof ServerPlayer player)) return;
+                  if (this.hookedIn != null || this.nibble <= 0) return;
+
+                  AutoFishMod.Session s = AutoFishMod.SESSIONS.get(player.getUUID());
+                  if (s == null) {
+                      // Pemain tanpa mod -> perilaku vanilla.
+                      if (!ServerPlayNetworking.canSend(player, Payloads.Start.TYPE)) return;
+                      AutoFishMod.SESSIONS.put(player.getUUID(), new AutoFishMod.Session(this.level().getGameTime()));
+                      AutoFishMod.sendStart(player);
+                      cir.setReturnValue(0);
+                  } else if (!s.won) {
+                      cir.setReturnValue(0); // minigame sedang jalan
+                  }
+                  // s.won == true -> lanjut vanilla (loot diberikan)
+              }
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame/client
+          cat > src/main/java/com/autofishminigame/client/FishingMinigame.java <<'AFEOF'
+          package com.autofishminigame.client;
+
+          import java.util.Random;
+
+          /** Logika minigame: zona hijau (kamu) mengejar ikan. Posisi 0..1. */
+          public class FishingMinigame {
+              public static final int SEGMENTS = 30;
+
+              // ---- Atur tingkat kesulitan di sini ----
+              private static final float ZONE_ACCEL = 0.25f;     // kehalusan gerak zona
+              private static final float ZONE_SPEED = 0.028f;    // kecepatan maks zona per tick
+              private static final float GAIN_PER_TICK = 0.0045f; // progres naik saat ikan di hijau
+              private static final float LOSS_PER_TICK = 0.0030f; // progres turun saat di luar
+              private static final float START_PROGRESS = 0.20f;
+
+              public final float zoneW;
+              public float zonePos = 0.5f;
+              public float zoneVel = 0f;
+              public float fishPos = 0.5f;
+              public float progress = START_PROGRESS;
+              public boolean finished = false;
+              public boolean won = false;
+
+              private float fishTarget = 0.5f;
+              private float fishSpeed = 0.01f;
+              private int retarget = 0;
+              private final Random rnd = new Random();
+
+              public FishingMinigame(float zoneW) {
+                  this.zoneW = zoneW;
+              }
+
+              public boolean fishInside() {
+                  return Math.abs(fishPos - zonePos) <= zoneW / 2f;
+              }
+
+              public void tick(boolean holdRight) {
+                  if (finished) return;
+
+                  // zona: tahan = kanan, lepas = kiri
+                  float target = holdRight ? 1f : -1f;
+                  zoneVel += (target * ZONE_SPEED - zoneVel) * ZONE_ACCEL;
+                  zonePos += zoneVel;
+                  float min = zoneW / 2f, max = 1f - zoneW / 2f;
+                  if (zonePos < min) { zonePos = min; zoneVel = 0; }
+                  if (zonePos > max) { zonePos = max; zoneVel = 0; }
+
+                  // ikan: gerak acak
+                  if (--retarget <= 0) {
+                      fishTarget = 0.05f + rnd.nextFloat() * 0.90f;
+                      fishSpeed = 0.008f + rnd.nextFloat() * 0.014f;
+                      retarget = 12 + rnd.nextInt(25);
+                  }
+                  float d = fishTarget - fishPos;
+                  fishPos += Math.signum(d) * Math.min(Math.abs(d), fishSpeed);
+
+                  // progres
+                  progress += fishInside() ? GAIN_PER_TICK : -LOSS_PER_TICK;
+                  if (progress >= 1f) { progress = 1f; finished = true; won = true; }
+                  if (progress <= 0f) { progress = 0f; finished = true; won = false; }
+              }
+
+              /** Pemain otomatis: kejar ikan dengan peredam kecepatan. */
+              public boolean autoHold() {
+                  return fishPos > zonePos + zoneVel * 5f;
+              }
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame/client
+          cat > src/main/java/com/autofishminigame/client/FishingHud.java <<'AFEOF'
+          package com.autofishminigame.client;
+
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.Font;
+          import net.minecraft.client.gui.GuiGraphicsExtractor;
+          import net.minecraft.network.chat.Component;
+          import org.joml.Matrix3x2fStack;
+
+          import java.util.Locale;
+
+          public class FishingHud {
+              public static void extract(GuiGraphicsExtractor g, DeltaTracker delta) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null) return;
+                  Font font = mc.font;
+                  int w = mc.getWindow().getGuiScaledWidth();
+                  int h = mc.getWindow().getGuiScaledHeight();
+
+                  FishingMinigame game = AutoFishClient.game;
+                  if (game != null) {
+                      drawCentered(g, font, Component.literal("TARIK!").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD),
+                              w / 2, h / 2 - 50, 3f, 0xFFFFFFFF);
+                      drawCentered(g, font, Component.literal("TAHAN SHIFT = KANAN, LEPAS = KIRI. JAGA IKAN DI HIJAU"),
+                              w / 2, h / 2 - 22, 1f, 0xFFBBBBBB);
+
+                      int n = FishingMinigame.SEGMENTS, cell = 5, gap = 1;
+                      int total = n * (cell + gap) - gap;
+                      int x0 = (w - total) / 2;
+                      int y0 = h - 64;
+                      g.fill(x0 - 2, y0 - 2, x0 + total + 2, y0 + 10, 0xAA000000);
+
+                      int fishCell = Math.max(0, Math.min(n - 1, (int) (game.fishPos * n)));
+                      boolean inside = game.fishInside();
+                      for (int i = 0; i < n; i++) {
+                          float f = (i + 0.5f) / n;
+                          boolean inZone = Math.abs(f - game.zonePos) <= game.zoneW / 2f;
+                          int color = inZone ? 0xFF55FF55 : 0xFF333333;
+                          if (i == fishCell) color = inside ? 0xFFFFFFFF : 0xFFFF3333;
+                          int x = x0 + i * (cell + gap);
+                          g.fill(x, y0, x + cell, y0 + 8, color);
+                      }
+                      g.text(font, (int) (game.progress * 100) + "%", x0 + total + 6, y0, 0xFF55FF55, true);
+                      return;
+                  }
+
+                  if (AutoFishClient.resultTicks > 0) {
+                      ChatFormatting fmt = switch (AutoFishClient.resultRarity) {
+                          case "UNCOMMON" -> ChatFormatting.AQUA;
+                          case "RARE" -> ChatFormatting.LIGHT_PURPLE;
+                          case "JUNK" -> ChatFormatting.GRAY;
+                          default -> ChatFormatting.GREEN;
+                      };
+                      Component title = Component.literal("[" + AutoFishClient.resultRarity + "] ")
+                              .withStyle(fmt, ChatFormatting.BOLD)
+                              .append(Component.literal(AutoFishClient.resultName).withStyle(fmt));
+                      drawCentered(g, font, title, w / 2, h / 2 - 40, 2f, 0xFFFFFFFF);
+                      String info = String.format(Locale.US, "%.2fkg | $%,.2f",
+                              AutoFishClient.resultWeight, AutoFishClient.resultPrice);
+                      drawCentered(g, font, Component.literal(info), w / 2, h / 2 - 16, 1f, 0xFFAAAAAA);
+                  }
+              }
+
+              private static void drawCentered(GuiGraphicsExtractor g, Font font, Component text,
+                                               int cx, int y, float scale, int argb) {
+                  Matrix3x2fStack pose = g.pose();
+                  pose.pushMatrix();
+                  pose.translate(cx, y);
+                  pose.scale(scale, scale);
+                  g.text(font, text, -font.width(text) / 2, 0, argb, true);
+                  pose.popMatrix();
+              }
+          }
+          AFEOF
+          mkdir -p src/main/java/com/autofishminigame/client
+          cat > src/main/java/com/autofishminigame/client/AutoFishClient.java <<'AFEOF'
+          package com.autofishminigame.client;
+
+          import com.autofishminigame.AutoFishMod;
+          import com.autofishminigame.Payloads;
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.item.Items;
+
+          import java.util.Random;
+
+          public class AutoFishClient implements ClientModInitializer {
+              public static FishingMinigame game;
+              public static boolean auto = false;
+
+              public static int resultTicks = 0;
+              public static String resultName = "";
+              public static String resultRarity = "COMMON";
+              public static float resultWeight = 0f;
+              public static double resultPrice = 0.0;
+
+              private static int clickDelay = -1; // tunda klik kanan saat ikan menyambar (mode auto)
+              private static int castDelay = 40;  // tunda sebelum lempar pancing lagi (mode auto)
+              private static final Random RNG = new Random();
+              private static KeyMapping toggleKey;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping.Category category = KeyMapping.Category.register(AutoFishMod.id("main"));
+                  toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                          "key.autofishminigame.toggle", InputConstants.Type.KEYSYM, InputConstants.KEY_J, category));
+
+                  HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT,
+                          AutoFishMod.id("fishing_hud"), FishingHud::extract);
+
+                  // /autofish -> nyalakan/matikan (berguna di HP tanpa keyboard)
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) ->
+                          dispatcher.register(ClientCommands.literal("autofish").executes(ctx -> {
+                              toggleAuto(Minecraft.getInstance());
+                              return 1;
+                          })));
+
+                  // Ikan menyambar
+                  ClientPlayNetworking.registerGlobalReceiver(Payloads.Bite.TYPE, (payload, context) -> {
+                      Minecraft mc = context.client();
+                      mc.gui.setOverlayMessage(
+                              Component.literal("IKAN MENYAMBAR! ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                                      .append(Component.literal("KLIK KANAN SEKARANG!").withStyle(ChatFormatting.WHITE)),
+                              false);
+                      if (auto) clickDelay = 6 + RNG.nextInt(8);
+                  });
+
+                  // Mulai minigame
+                  ClientPlayNetworking.registerGlobalReceiver(Payloads.Start.TYPE, (payload, context) -> {
+                      game = new FishingMinigame(payload.zoneWidth());
+                      clickDelay = -1;
+                      context.client().gui.setOverlayMessage(Component.empty(), false);
+                  });
+
+                  // Kartu hasil tangkapan
+                  ClientPlayNetworking.registerGlobalReceiver(Payloads.Result.TYPE, (payload, context) -> {
+                      resultName = payload.name();
+                      resultRarity = payload.rarity();
+                      resultWeight = payload.weight();
+                      resultPrice = payload.price();
+                      resultTicks = 70;
+                      castDelay = 30 + RNG.nextInt(30);
+                  });
+
+                  // Ikan lolos
+                  ClientPlayNetworking.registerGlobalReceiver(Payloads.Lost.TYPE, (payload, context) -> {
+                      context.client().gui.setOverlayMessage(
+                              Component.literal("Ikan lolos!").withStyle(ChatFormatting.RED), false);
+                      castDelay = 30 + RNG.nextInt(30);
+                  });
+
+                  ClientTickEvents.END_CLIENT_TICK.register(AutoFishClient::onTick);
+              }
+
+              private static void onTick(Minecraft mc) {
+                  if (mc.player == null) {
+                      game = null;
+                      return;
+                  }
+                  while (toggleKey.consumeClick()) toggleAuto(mc);
+                  if (resultTicks > 0) resultTicks--;
+
+                  // ---- minigame berjalan ----
+                  if (game != null) {
+                      boolean hold = auto ? game.autoHold() : mc.options.keyShift.isDown();
+                      game.tick(hold);
+                      if (game.finished) {
+                          boolean win = game.won;
+                          game = null;
+                          ClientPlayNetworking.send(new Payloads.Finish(win));
+                      }
+                      return;
+                  }
+
+                  if (!auto) return;
+
+                  // ---- mode mancing otomatis ----
+                  if (clickDelay > 0 && --clickDelay == 0) {
+                      useRod(mc); // klik kanan saat ikan menyambar
+                      return;
+                  }
+                  if (!mc.player.getMainHandItem().is(Items.FISHING_ROD)) return;
+
+                  if (mc.player.fishing == null) {
+                      if (castDelay > 0) {
+                          castDelay--;
+                      } else {
+                          useRod(mc); // lempar pancing
+                          castDelay = 30 + RNG.nextInt(20);
+                      }
+                  }
+              }
+
+              private static void useRod(Minecraft mc) {
+                  if (mc.gameMode == null || mc.player == null) return;
+                  mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
+                  mc.player.swing(InteractionHand.MAIN_HAND);
+              }
+
+              private static void toggleAuto(Minecraft mc) {
+                  auto = !auto;
+                  clickDelay = -1;
+                  castDelay = 20;
+                  if (mc.player != null) {
+                      mc.player.displayClientMessage(
+                              Component.literal(auto ? "Mancing otomatis: ON" : "Mancing otomatis: OFF")
+                                      .withStyle(auto ? ChatFormatting.GREEN : ChatFormatting.RED), true);
+                  }
+              }
+          }
+          AFEOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: current
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autofish-minigame-jar
+          path: build/libs/*.jar
